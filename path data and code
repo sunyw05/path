@@ -1,0 +1,431 @@
+def set_risk_from_paper(G, prob_attr="prob", weight_attr="weight", epsilon=1e-9):
+    """
+    按论文公式计算节点风险：
+      e_v = c_v * b_v
+      R_v = (sum_{边 (v, u)} w_{vu} * e_v) / deg(v) = e_v * avg_w_incident(v)
+
+    其中：
+      c_v 为加权聚类系数（使用边属性 `weight_attr`）
+      b_v 为加权介数中心性（最短路距离使用 1 / prob，prob 取自 `prob_attr`）
+      w_{vu} 为边 (v,u) 上的权重（使用 `weight_attr`）
+    计算完成后将 'risk' 写入每个节点属性。
+    """
+    import networkx as nx
+    import math
+
+    # 1) 为介数中心性准备“距离”属性：dist = 1 / prob
+    #    避免 0 概率导致除零
+    for u, v, d in G.edges(data=True):
+        p = d.get(prob_attr, 0.0)
+        if p is None:
+            p = 0.0
+        p = max(float(p), epsilon)
+        d["dist"] = 1.0 / p
+
+    # 2) 加权聚类系数（使用边属性 `weight_attr`）
+    c_dict = nx.clustering(G, weight=weight_attr)
+
+    # 3) 加权介数中心性（基于 dist 的最短路）
+    b_dict = nx.betweenness_centrality(G, weight="dist", normalized=True)
+
+    # 4) 影响度 e = c * b
+    e_dict = {v: float(c_dict.get(v, 0.0)) * float(b_dict.get(v, 0.0)) for v in G.nodes()}
+
+    # 5) R_v = e_v * 平均关联边权
+    R = {}
+    for v in G.nodes():
+        deg = G.degree(v)
+        if deg == 0:
+            R[v] = 0.0
+            continue
+        # 计算与 v 相连的边的平均权重（使用 weight_attr）
+        w_sum = 0.0
+        for nbr in G.neighbors(v):
+            w_sum += float(G[v][nbr].get(weight_attr, 0.0) or 0.0)
+        avg_w = w_sum / float(deg)
+        R[v] = e_dict.get(v, 0.0) * avg_w
+
+    # 6) 写回图
+    nx.set_node_attributes(G, R, name="risk")
+    return R  # 可选：返回字典供检查
+
+
+
+
+import networkx as nx
+import heapq
+import pandas as pd
+from collections import defaultdict
+import random
+import time
+
+# ---------- 1. 构图 ----------
+G = nx.Graph()
+
+
+# 添加节点
+G.add_nodes_from([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 80, 81, 82, 83, 84, 85, 87, 88, 89, 90, 91, 92, 93, 94, 95, 111, 112, 113, 114, 115, 86])
+
+# 添加带权边
+G.add_weighted_edges_from([(1, 2, 0.475), (1, 8, 0.611), (1, 14, 0.44), (1, 15, 0.438), (1, 47, 0.244), (1, 67, 0.628), (2, 3, 0.305), (2, 13, 0.308), (2, 14, 0.481), (2, 15, 0.608), (2, 42, 0.089), (2, 45, 0.089), (2, 67, 0.465), (3, 44, 0.205), (4, 5, 0.108), (4, 39, 0.108), (4, 49, 0.108), (5, 40, 0.205), (6, 7, 0.185), (6, 9, 0.136), (6, 50, 0.205), (7, 8, 0.546), (7, 9, 0.473), (7, 10, 0.378), (7, 11, 0.225), (7, 13, 0.269), (7, 14, 0.266), (7, 51, 0.205), (8, 9, 0.31), (8, 13, 0.604), (8, 67, 0.728), (8, 57, 0.63), (9, 10, 0.173), (9, 57, 0.386), (9, 63, 0.305), (9, 67, 0.406), (10, 11, 0.186), (10, 58, 0.205), (11, 59, 0.205), (12, 60, 0.205), (13, 15, 0.509), (13, 57, 0.382), (13, 53, 0.264), (14, 67, 0.73), (14, 57, 0.486), (14, 64, 0.3), (15, 67, 0.71), (15, 57, 0.592), (15, 54, 0.294), (31, 32, 0.157), (31, 33, 0.157), (31, 34, 0.157), (31, 35, 0.157), (31, 36, 0.157), (31, 37, 0.157), (31, 68, 0.157), (31, 69, 0.157), (31, 70, 0.157), (31, 71, 0.157), (31, 72, 0.157), (31, 73, 0.157), (32, 41, 0.147), (32, 42, 0.24), (32, 43, 0.137), (32, 45, 0.171), (32, 46, 0.157), (32, 47, 0.098), (32, 48, 0.24), (32, 49, 0.118), (32, 52, 0.079), (32, 83, 0.07), (33, 52, 0.079), (33, 56, 0.137), (33, 58, 0.118), (33, 59, 0.157), (33, 86, 0.069), (34, 60, 0.157), (34, 62, 0.119), (34, 87, 0.069), (35, 50, 0.07), (35, 54, 0.157), (35, 87, 0.069), (36, 63, 0.108), (36, 64, 0.157), (36, 65, 0.137), (36, 66, 0.137), (36, 87, 0.069), (37, 67, 0.089), (37, 87, 0.069), (38, 39, 0.079), (38, 81, 0.069), (39, 40, 0.089), (39, 88, 0.128), (41, 82, 0.127), (42, 44, 0.181), (43, 90, 0.127), (44, 48, 0.162), (44, 45, 0.178), (45, 94, 0.07), (46, 82, 0.127), (47, 67, 0.18), (47, 90, 0.128), (48, 90, 0.127), (50, 93, 0.205), (51, 93, 0.205), (53, 55, 0.383), (53, 54, 0.159), (53, 89, 0.225), (54, 67, 0.25), (55, 57, 0.301), (55, 89, 0.266), (56, 92, 0.127), (57, 63, 0.263), (57, 64, 0.256), (58, 95, 0.186), (59, 80, 0.128), (60, 89, 0.127), (63, 67, 0.263), (64, 67, 0.257), (65, 91, 0.127), (66, 91, 0.127), (68, 87, 0.069), (69, 83, 0.069), (70, 83, 0.069), (71, 83, 0.069), (72, 84, 0.069), (73, 84, 0.069), (83, 84, 0.617), (83, 88, 0.488), (83, 85, 0.598), (83, 86, 0.549), (83, 87, 0.552), (83, 90, 0.241), (84, 86, 0.605), (84, 87, 0.6), (84, 89, 0.5), (84, 90, 0.239), (85, 86, 0.61), (85, 87, 0.597), (85, 89, 0.499), (87, 88, 0.597), (87, 89, 0.518), (87, 91, 0.135), (88, 86, 0.61), (88, 89, 0.499), (89, 86, 0.5), (90, 91, 0.435), (90, 92, 0.402), (90, 95, 0.344), (91, 92, 0.341), (91, 95, 0.341)])
+
+# 层次信息
+function_nodes = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+structure_nodes = [31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73]
+formal_nodes = [80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95]
+        
+content_nodes = function_nodes + structure_nodes + formal_nodes
+
+# 把权重视为传播概率 prob，并保留原 weight
+for u, v, d in G.edges(data=True):
+    d["prob"] = float(d.get("weight", 0.0))
+
+set_risk_from_paper(G, prob_attr="prob", weight_attr="weight")
+
+# ---------- 2. 参数 ----------
+source_nodes = [2, 58, 59, 60, 91, 95]
+K = 5
+alpha = 0.5
+epsilon = 1e-6
+prob_threshold = 0.05
+
+def edge_cost(u, v, G, alpha=0.0, freq_map=None):
+    """按论文设定的公式计算一条边的代价；alpha=0 表示初始阶段。"""
+    p = G[u][v].get("prob", 0.0)
+    if p < prob_threshold:
+        return float("inf")
+    f = 0
+    if freq_map is not None:
+        key = tuple(sorted((u, v)))  # 无向边归一化
+        f = freq_map.get(key, 0)
+    return 1.0 / (p + alpha * f + epsilon)
+
+def path_cost(path, G, alpha=0.0, freq_map=None):
+    total = 0.0
+    for i in range(len(path)-1):
+        u, v = path[i], path[i+1]
+        c = edge_cost(u, v, G, alpha=alpha, freq_map=freq_map)
+        if c == float("inf"):
+            return float("inf")
+        total += c
+    Rv = G.nodes[path[-1]].get("risk", 1.0)
+    return Rv * total
+
+# ---------- 3. 目标集合（叶子） ----------
+leaf_targets = {n for n in G.nodes if G.degree(n) == 1}
+
+# ---------- 4. 初始路径提取（不含频次反馈） ----------
+start = time.time()
+candidate_paths = defaultdict(list)
+edge_freq = defaultdict(int)
+
+for s in source_nodes:
+    # 只面向叶子作为目标
+    # 使用 shortest_simple_paths，并用初始代价作为排序依据
+    # 为防止组合爆炸，先按 hop 限制搜索半径
+    for t in leaf_targets:
+        if t == s:
+            continue
+        try:
+            # 生成简单路径，按“边数”近似剪枝，再在前若干条里按代价精排
+            gen = nx.shortest_simple_paths(G, s, t, weight=None)  # 无权生成，先以最少跳数为主
+            picked = []
+            for k, path in zip(range(50), gen):  # 每对源-目标最多看前 50 条
+                c0 = path_cost(path, G, alpha=0.0, freq_map=None)
+                if c0 != float("inf"):
+                    picked.append((c0, path))
+            if picked:
+                topk = heapq.nsmallest(K, picked, key=lambda x: x[0])
+                for c0, path in topk:
+                    candidate_paths[s].append((c0, path))
+                    # 统计频次（无向边归一化）
+                    for i in range(len(path)-1):
+                        key = tuple(sorted((path[i], path[i+1])))
+                        edge_freq[key] += 1
+        except nx.NetworkXNoPath:
+            continue
+
+# ---------- 5. 频次反馈后更新代价 ----------
+final_paths = []
+for s, plist in candidate_paths.items():
+    # 对每个源点：拿初始阶段前 K 条，再用频次反馈后的代价重算并输出
+    topk = heapq.nsmallest(K, plist, key=lambda x: x[0])
+    for _, path in topk:
+        c1 = path_cost(path, G, alpha=alpha, freq_map=edge_freq)
+        final_paths.append((s, path, c1))
+
+# ---------- 6. 输出 ----------
+df_paths = pd.DataFrame([
+    {"源点": s, "路径": " → ".join(map(str, path)), "最终传播代价": round(cost, 4)}
+    for s, path, cost in final_paths
+]).sort_values(by=["源点", "最终传播代价"])
+
+df_edges = pd.DataFrame([
+    {"边": f"{u} ↔ {v}", "频次": freq}
+    for (u, v), freq in edge_freq.items()
+]).sort_values("频次", ascending=False)
+
+print("\n===== 传播路径及最终代价 =====")
+print(df_paths.to_string(index=False))
+
+print("\n===== 边使用频次 =====")
+print(df_edges.to_string(index=False))
+
+print("\n✅ 总耗时：", round(time.time() - start, 2), "秒")
+
+
+
+
+import pulp
+import pandas as pd
+from collections import defaultdict
+import math
+import itertools
+
+# ========= 预期输入 =========
+# 需要已存在：
+# candidate_paths: dict[source] -> list of (init_cost, path)
+# edge_freq: dict[(u,v)] -> int   （无向边用 tuple(sorted((u,v)))）
+# path_cost(path, G, alpha, freq_map) -> float
+# source_nodes: list[int]  （与你生成候选的源点保持一致）
+# ==========================
+
+def build_indices(candidate_paths, G, alpha, edge_freq):
+    """把候选路径映射成索引，并计算更新后的代价。"""
+    path_index = {}      # idx -> (source, path)
+    index_path = {}      # (source, tuple(path)) -> idx
+    path_costs = {}      # tuple(path) -> updated_cost
+    all_nodes = set()
+    i = 0
+    for s, plist in candidate_paths.items():
+        for _, path in plist:
+            c1 = path_cost(path, G, alpha=alpha, freq_map=edge_freq)
+            tpath = tuple(path)
+            path_costs[tpath] = float(c1)
+            index_path[(s, tpath)] = i
+            path_index[i] = (s, path)
+            all_nodes.update(path)
+            i += 1
+    return path_index, index_path, path_costs, all_nodes
+
+def build_incidence(path_index):
+    """构建节点到路径的关联，用于 y_v >= sum x_i。"""
+    node_to_paths = defaultdict(list)
+    for idx, (_, path) in path_index.items():
+        for v in path:
+            node_to_paths[v].append(idx)
+    return node_to_paths
+
+def solve_weighted_sum(candidate_paths, G, alpha, edge_freq, w_node=1.0, integer_y=True, msg=False):
+    """加权和法：min  Σ c(p)*x + w_node * Σ y。"""
+    path_index, index_path, path_costs, all_nodes = build_indices(candidate_paths, G, alpha, edge_freq)
+    node_to_paths = build_incidence(path_index)
+
+    model = pulp.LpProblem("MOO_WeightedSum", pulp.LpMinimize)
+
+    x = {idx: pulp.LpVariable(f"x_{idx}", cat="Binary") for idx in path_index}
+    y_cat = "Integer" if integer_y else "Binary"
+    y = {v: pulp.LpVariable(f"y_{v}", lowBound=0, cat=y_cat) for v in all_nodes}
+
+    # 目标
+    total_cost = pulp.lpSum(path_costs[tuple(path)] * x[idx] for idx, (_, path) in path_index.items())
+    total_visits = pulp.lpSum(y[v] for v in all_nodes)
+    model += total_cost + w_node * total_visits
+
+    # 约束：每个源点恰好选一条
+    for s, plist in candidate_paths.items():
+        indices = [index_path[(s, tuple(p))] for _, p in plist]
+        if indices:
+            model += pulp.lpSum(x[i] for i in indices) == 1
+
+    # 约束：y_v ≥ Σ x_i
+    for v, idxs in node_to_paths.items():
+        model += y[v] >= pulp.lpSum(x[i] for i in idxs)
+
+    model.solve(pulp.PULP_CBC_CMD(msg=msg))
+
+    sel = [idx for idx, var in x.items() if pulp.value(var) == 1]
+    total_cost_val = pulp.value(total_cost)
+    total_visits_val = pulp.value(total_visits)
+
+    return {
+        "x": x, "y": y, "path_index": path_index, "path_costs": path_costs,
+        "selected_indices": sel,
+        "obj_cost": total_cost_val,
+        "obj_visits": total_visits_val,
+        "w_node": w_node,
+    }
+
+def solve_epsilon_constraint(candidate_paths, G, alpha, edge_freq, eps_visits, integer_y=True, msg=False):
+    """ε-约束法：min Σ c(p)*x  s.t.  Σ y ≤ eps_visits。"""
+    path_index, index_path, path_costs, all_nodes = build_indices(candidate_paths, G, alpha, edge_freq)
+    node_to_paths = build_incidence(path_index)
+
+    model = pulp.LpProblem("MOO_EpsilonConstraint", pulp.LpMinimize)
+
+    x = {idx: pulp.LpVariable(f"x_{idx}", cat="Binary") for idx in path_index}
+    y_cat = "Integer" if integer_y else "Binary"
+    y = {v: pulp.LpVariable(f"y_{v}", lowBound=0, cat=y_cat) for v in all_nodes}
+
+    total_cost = pulp.lpSum(path_costs[tuple(path)] * x[idx] for idx, (_, path) in path_index.items())
+    total_visits = pulp.lpSum(y[v] for v in all_nodes)
+    model += total_cost
+
+    for s, plist in candidate_paths.items():
+        indices = [index_path[(s, tuple(p))] for _, p in plist]
+        if indices:
+            model += pulp.lpSum(x[i] for i in indices) == 1
+
+    for v, idxs in node_to_paths.items():
+        model += y[v] >= pulp.lpSum(x[i] for i in idxs)
+
+    model += total_visits <= eps_visits
+
+    model.solve(pulp.PULP_CBC_CMD(msg=msg))
+
+    sel = [idx for idx, var in x.items() if pulp.value(var) == 1]
+    total_cost_val = pulp.value(total_cost)
+    total_visits_val = pulp.value(total_visits)
+
+    return {
+        "x": x, "y": y, "path_index": path_index, "path_costs": path_costs,
+        "selected_indices": sel,
+        "obj_cost": total_cost_val,
+        "obj_visits": total_visits_val,
+        "eps_visits": eps_visits,
+    }
+
+def solve_lexicographic(candidate_paths, G, alpha, edge_freq, delta=1e-6, integer_y=True, msg=False):
+    """字典序：先最小化代价，再在代价≤最优+delta 下最小化节点访问。"""
+    # 第一阶段：min cost
+    r1 = solve_epsilon_constraint(candidate_paths, G, alpha, edge_freq, eps_visits=10**9, integer_y=integer_y, msg=msg)
+    best_cost = r1["obj_cost"]
+
+    # 第二阶段：在 cost ≤ best_cost + delta 下 min visits
+    path_index, index_path, path_costs, all_nodes = build_indices(candidate_paths, G, alpha, edge_freq)
+    node_to_paths = build_incidence(path_index)
+
+    model = pulp.LpProblem("MOO_Lexicographic_Phase2", pulp.LpMinimize)
+
+    x = {idx: pulp.LpVariable(f"x_{idx}", cat="Binary") for idx in path_index}
+    y_cat = "Integer" if integer_y else "Binary"
+    y = {v: pulp.LpVariable(f"y_{v}", lowBound=0, cat=y_cat) for v in all_nodes}
+
+    total_cost = pulp.lpSum(path_costs[tuple(path)] * x[idx] for idx, (_, path) in path_index.items())
+    total_visits = pulp.lpSum(y[v] for v in all_nodes)
+    model += total_visits
+
+    for s, plist in candidate_paths.items():
+        indices = [index_path[(s, tuple(p))] for _, p in plist]
+        if indices:
+            model += pulp.lpSum(x[i] for i in indices) == 1
+
+    for v, idxs in node_to_paths.items():
+        model += y[v] >= pulp.lpSum(x[i] for i in idxs)
+
+    model += total_cost <= best_cost + delta
+
+    model.solve(pulp.PULP_CBC_CMD(msg=msg))
+
+    sel = [idx for idx, var in x.items() if pulp.value(var) == 1]
+    total_cost_val = pulp.value(total_cost)
+    total_visits_val = pulp.value(total_visits)
+
+    return {
+        "x": x, "y": y, "path_index": path_index, "path_costs": path_costs,
+        "selected_indices": sel,
+        "obj_cost": total_cost_val,
+        "obj_visits": total_visits_val,
+        "best_cost_phase1": best_cost
+    }
+
+def extract_solution_dataframe(res):
+    rows = []
+    for idx in res["selected_indices"]:
+        s, path = res["path_index"][idx]
+        c = res["path_costs"][tuple(path)]
+        rows.append({"源点": s, "路径": " → ".join(map(str, path)), "路径代价": round(c, 6)})
+    df = pd.DataFrame(rows).sort_values(["源点", "路径代价"]).reset_index(drop=True)
+    return df
+
+def sweep_weighted_sum(candidate_paths, G, alpha, edge_freq, weights, integer_y=True, msg=False, dedup=True):
+    """遍历一组权重，返回非支配解近似集合。"""
+    sols = []
+    seen = set()
+    for w in weights:
+        r = solve_weighted_sum(candidate_paths, G, alpha, edge_freq, w_node=w, integer_y=integer_y, msg=msg)
+        key = tuple(sorted(r["selected_indices"]))
+        if (not dedup) or (key not in seen):
+            sols.append({
+                "method": "weighted",
+                "w_node": w,
+                "obj_cost": r["obj_cost"],
+                "obj_visits": r["obj_visits"],
+                "solution": r
+            })
+            seen.add(key)
+    return sols
+
+def sweep_epsilon(candidate_paths, G, alpha, edge_freq, eps_values, integer_y=True, msg=False, dedup=True):
+    sols = []
+    seen = set()
+    for eps in eps_values:
+        r = solve_epsilon_constraint(candidate_paths, G, alpha, edge_freq, eps_visits=eps, integer_y=integer_y, msg=msg)
+        key = tuple(sorted(r["selected_indices"]))
+        if (not dedup) or (key not in seen):
+            sols.append({
+                "method": "epsilon",
+                "eps": eps,
+                "obj_cost": r["obj_cost"],
+                "obj_visits": r["obj_visits"],
+                "solution": r
+            })
+            seen.add(key)
+    return sols
+
+def pareto_filter(solutions, tol=1e-9):
+    pts = []
+    for s in solutions:
+        c = s.get("obj_cost", None)
+        v = s.get("obj_visits", None)
+        if c is None or v is None:
+            continue
+        try:
+            c = float(c); v = float(v)
+        except Exception:
+            continue
+        if math.isnan(c) or math.isnan(v):
+            continue
+        pts.append((c, v, s))
+
+    # 只按 (cost, visits) 排序，避免比较 dict
+    pts.sort(key=lambda t: (t[0], t[1]))
+
+    front = []
+    best_vis = float("inf")
+    for c, v, s in pts:
+        if v < best_vis - tol:
+            front.append(s)
+            best_vis = v
+
+    return front
+
+
+# ========= 用法示例 =========
+# ==== 扫描并输出非支配前沿 ====
+assert "candidate_paths" in globals() and "edge_freq" in globals() and "path_cost" in globals() and "G" in globals()
+
+weights = [0.1, 0.3, 1, 3, 10, 30, 100]
+eps_values = list(range(10, 25))  # 可按你的图规模调整
+
+sols = sweep_weighted_sum(candidate_paths, G, alpha=0.5, edge_freq=edge_freq, weights=weights, integer_y=True, msg=False) \
+     + sweep_epsilon(candidate_paths, G, alpha=0.5, edge_freq=edge_freq, eps_values=eps_values, integer_y=True, msg=False)
+
+front = pareto_filter(sols)
+
+for i, s in enumerate(front, 1):
+    tag = f"weighted, w={s['w_node']}" if s["method"] == "weighted" else f"epsilon, eps={s['eps']}"
+    print(f"\n=== 非支配解 {i} ｜ {tag} ｜ cost={s['obj_cost']:.6f}, visits={s['obj_visits']:.6f} ===")
+    df = extract_solution_dataframe(s["solution"])
+    print(df.to_string(index=False))
+
